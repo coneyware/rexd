@@ -33,8 +33,15 @@
  *     キー入力を待つコマンドを打つと実機側で固まるので注意。
  *     "<NUL" を付けても防げない (実機で確認)。
  *     引数無しの DATE は固まったままで、実機のキーボードからも抜けられなくなる。
- *   - 固まってリセットすると書きかけの TMPFILE が残り、次のコマンドの前にそれを消す所で
- *     「ディスクの管理領域が破壊されています」の白帯が出た (A で抜ければ消えている)。
+ *   - TMPFILE は "A:\<実行ファイル名>_<PSP アドレス>.TMP" (make_tmpname)。
+ *     プロセスごとに名前が違い、残ったときにどのプログラムの物か分かる。
+ *   - rexd の中から rexd を起動すると、子のログ (子の標準出力 = 親の TMPFILE) が、
+ *     子で put したファイルの途中に混ざる。子の終了時に「ファイル共有違反」の白帯も出る。
+ *     TMPFILE の名前が親子で別でも起きる (実機で確認。原因は未調査)。入れ子で使わないこと。
+ *   - 固まってリセットすると書きかけの TMPFILE が残る。名前は起動ごとに変わり得るので
+ *     自動では消さない (動いている別の rexd の TMPFILE を消しかねない)。手で消すこと。
+ *     固定名だった頃、残ったものを消す所で「ディスクの管理領域が破壊されています」の
+ *     白帯が出たことがある。
  *   - 出力は、rexd 自身のハンドル 1 / 2 を DOS _DUP0 で TMPFILE に付け替えてから
  *     system() を呼んで取る (子は標準ハンドルを引き継ぐ)。標準エラー出力も取れる。
  *     コマンド行に ">" を付ける方式ではないので、コマンド側にリダイレクトを書いてもよい。
@@ -71,7 +78,10 @@
 #define XFER_BUFSZ   4096       /* put / get の 1 回の read/write 量 */
 #define XFER_TIMEOUT 30         /* put の受信中、これだけ無通信なら打ち切る (秒) */
 
-#define TMPFILE      "A:\\REXD.TMP"     /* コマンド出力の一時ファイル */
+/* コマンド出力の一時ファイル。起動時に make_tmpname() で
+ * "A:\<実行ファイル名>_<PSP アドレス 16 進 8 桁>.TMP" にする (プロセスごとに一意) */
+static char tmppath[3 + 9 + 1 + 8 + 4 + 1];
+#define TMPFILE      tmppath
 #define PROMPT       "rexd> "
 
 #ifndef O_BINARY
@@ -151,6 +161,38 @@ fmt_hex8 (char *buf, unsigned long v)
       v >>= 4;
     }
   buf[8] = '\0';
+}
+
+/* 一時ファイル名を作る。実行ファイル名 (拡張子を除いた最大 9 文字) と、自分の PSP の
+ * アドレスを入れる。PSP は動いているプロセスごとに違うので、rexd の中から rexd を起動
+ * しても親子で名前がぶつからない。リセットで残ったときも、どのプログラムの残りか分かる。
+ * 名前部分は 9 + 1 + 8 = 18 文字で、Human68k の 18+3 に収まる */
+static void
+make_tmpname (void)
+{
+  struct dos_psp *psp = _dos_getpdb ();
+  const char *name = psp->exe_name;
+  char *p = tmppath;
+  unsigned long v = (unsigned long) psp;
+  int i;
+
+  memcpy (p, "A:\\", 3);
+  p += 3;
+  for (i = 0; i < 9 && name[i] != '\0' && name[i] != '.'; i++)
+    *p++ = name[i];
+  if (i == 0)
+    {
+      memcpy (p, "REXD", 4);
+      p += 4;
+    }
+  *p++ = '_';
+  for (i = 7; i >= 0; i--)
+    {
+      p[i] = "0123456789ABCDEF"[v & 15];
+      v >>= 4;
+    }
+  p += 8;
+  strcpy (p, ".TMP");
 }
 
 /* 10 進の非負整数。駄目なら -1 (上限は 2^31 未満) */
@@ -863,6 +905,7 @@ main (int argc, char **argv)
   if (!have_allow)
     return usage ();
   fmt_ipv4 (allowstr, allow);
+  make_tmpname ();
 
   ls = socket (AF_INET, SOCK_STREAM, 0);
   if (ls < 0)
@@ -897,6 +940,9 @@ main (int argc, char **argv)
   put_str (1, "), peer ");
   put_str (1, allowstr);
   put_str (1, " only\n");
+  put_str (1, "rexd: temp file ");
+  put_str (1, tmppath);
+  put_str (1, "\n");
 
   for (;;)
     {
