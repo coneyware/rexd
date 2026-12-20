@@ -40,6 +40,8 @@ X68000（実機）:
 
 ## ビルド
 
+ビルド済みの `rexd.x` は [Releases](https://github.com/coneyware/rexd/releases) にあります。自分でビルドする場合は次のとおりです。
+
 ```sh
 make
 ```
