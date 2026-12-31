@@ -29,7 +29,7 @@
  *   - fork/exec/popen は無い。system() は libx68k の実装で、
  *     getenv("SHELL") (無ければ "command.x") + " " + 引数 を DOS _EXEC に渡す。
  *     "/C" は付けてくれないのでこちらで付ける。合計 255 バイト超は -1 (E2BIG)。
- *   - コマンドの実行中は recv も poll もしない (シングルタスク)。
+ *   - コマンドの実行中は read も poll もしない (シングルタスク)。
  *     キー入力を待つコマンドを打つと実機側で固まるので注意。
  *     "<NUL" を付けても防げない (実機で確認)。
  *     引数無しの DATE は固まったままで、実機のキーボードからも抜けられなくなる。
@@ -70,6 +70,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <x68k/dos.h>
+#include <x68k/iocs.h>
 
 #define DEFAULT_PORT 7008
 #define BUFSZ        256
@@ -428,6 +429,57 @@ do_cd (int cs, const char *arg)
   return send_str (cs, "ok\r\n");
 }
 
+/* bgdrv (裏でプログラムを動かす常駐プログラム) が居れば 1。
+ * trap #1 の飛び先の 8 バイト手前に "BGDR" の印がある。
+ * rexd から bgdrv を常駐させることもできるので、起動時に 1 度ではなく毎回調べる */
+static int
+bgdrv_resident (void)
+{
+  unsigned long to;
+
+  to = (unsigned long) _iocs_b_lpeek ((const void *) 0x84) & 0x00fffffe;
+  return _iocs_b_lpeek ((const void *) (to - 8)) == 0x42474452;    /* "BGDR" */
+}
+
+/* Human68k の「DOS コール処理中」の深さ (word)。0 以外の間はスレッドを切り替えない。
+ * HUMAN.SYS 3.02 で確かめた番地。bgdrv が居るときだけ触る */
+#define HU_INDOS (*(volatile unsigned short *) 0x1c08)
+
+/* _DUP0 で付け替えた標準ハンドル 1 / 2 を戻す。s1 / s2 は付け替えたときの _DUP0 の
+ * 戻り値で、負なら戻さない。
+ *
+ * bgdrv が居るときは 2 巡する。_DUP0 の第 1 引数は Human には「内部番号」だが、bgdrv 2.00 は
+ * 「ハンドル」と見なし、今それが指す先を覚えて、スレッドが切り替わるたびに書き戻す。
+ * _dos_dup0 (1, 1) で戻すと、1 巡目はまだ付け替え先を指しているハンドル 1 を見て、これから
+ * 閉じるファイルを覚えてしまう。2 巡目なら Human 側が戻っているので正しい方を覚える。
+ * 間で切り替わると間違った方を書き戻されるので、HU_INDOS を立てて切り替えを止める
+ * (割り込みは止めない。止めると通信の受信を落とす)。 */
+static void
+std_restore (int s1, int s2)
+{
+  int bg = bgdrv_resident ();
+  int ssp = 0;
+  int pass;
+
+  if (bg)
+    {
+      ssp = _dos_super (0);
+      HU_INDOS += 1;
+    }
+  for (pass = 0; pass < (bg ? 2 : 1); pass++)
+    {
+      if (s2 >= 0)
+        _dos_dup0 (s2, 2);
+      if (s1 >= 0)
+        _dos_dup0 (s1, 1);
+    }
+  if (bg)
+    {
+      HU_INDOS -= 1;
+      _dos_super (ssp);
+    }
+}
+
 /* COMMAND.X に渡して実行し、TMPFILE に落とした標準出力・標準エラー出力を送り返す */
 static int
 do_system (int cs, const char *cmd)
@@ -450,7 +502,7 @@ do_system (int cs, const char *cmd)
   /* rexd 自身のハンドル 1 / 2 を TMPFILE に向けてから子を起こす (子は標準ハンドルを引き継ぐ)。
    * DOS _DUP0 は複製ではなく「標準ハンドル n の指す先を fd に付け替える」だけなので、
    * 付け替えている間は fd を閉じてはいけない (閉じると 1 / 2 が閉じたハンドルを指す)。
-   * 戻すときは _DUP0 が返した「付け替え前の指す先」を渡す。
+   * 戻すときは _DUP0 が返した「付け替え前の指す先」を std_restore に渡す。
    * 差し替えている間は put_str (1, ...) を呼ばないこと (ファイルに混ざる)。 */
   s1 = s2 = -1;
   fd = open (TMPFILE, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0666);
@@ -465,10 +517,7 @@ do_system (int cs, const char *cmd)
   rc = ok ? system (cmdline) : 0;
 
   /* 成否に関わらず元に戻してから閉じる */
-  if (s2 >= 0)
-    _dos_dup0 (s2, 2);
-  if (s1 >= 0)
-    _dos_dup0 (s1, 1);
+  std_restore (s1, s2);
   if (fd >= 0)
     close (fd);
   if (!ok)
@@ -575,7 +624,7 @@ xfer_ok (int cs, const char *what, const char *path, long size, unsigned long cr
   return send_str (cs, "\r\n");
 }
 
-/* put <path> <size>。pending は「この行の後ろに recv 済みの未処理バイトがある」。
+/* put <path> <size>。pending は「この行の後ろに読み込み済みの未処理バイトがある」。
  * 戻り値: 0 続ける、-1 接続を切る */
 static int
 do_put (int cs, char *arg, int pending)
@@ -631,7 +680,7 @@ do_put (int cs, char *arg, int pending)
           break;
         }
       want = (remain < XFER_BUFSZ) ? (int) remain : XFER_BUFSZ;
-      n = recv (cs, xbuf, want, 0);
+      n = read (cs, xbuf, want);       /* recv にしない (理由は serve に) */
       if (n <= 0)
         {
           why = "peer closed";
@@ -707,7 +756,7 @@ do_get (int cs, char *path)
 }
 
 /* 1 行分 (NUL 終端、CR/LF 無し) を処理する。line は書き換える。
- * pending は「この行の後ろに recv 済みの未処理バイトがある」 */
+ * pending は「この行の後ろに読み込み済みの未処理バイトがある」 */
 static int
 do_line (int cs, char *line, int pending)
 {
@@ -804,7 +853,10 @@ serve (int cs)
           return SRV_ABORT;
         }
 
-      n = recv (cs, buf, sizeof (buf), 0);
+      /* recv ではなく read で読む。xip の recv (31 番) は、届いたかたまりのうち頼んだ長さを超えた分を
+       * 捨てるので、長い行では LF ごと消えて返事ができなくなる。read (29 番) は残りを取り置き、
+       * 次の poll / read で渡してくれる。 */
+      n = read (cs, buf, sizeof (buf));
       if (n == 0)
         {
           put_str (1, "rexd: peer closed\n");
@@ -812,7 +864,7 @@ serve (int cs)
         }
       if (n < 0)
         {
-          fail ("recv()", n);
+          fail ("read()", n);
           return SRV_ABORT;
         }
 
