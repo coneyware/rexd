@@ -321,6 +321,58 @@ fail (const char *what, long rc)
   put_str (2, ")\n");
 }
 
+/* ---- HELP キー ---- */
+
+/* IOCS _BITSNS: グループ 10 のビット 4 が HELP */
+#define HELP_GROUP   0x0a
+#define HELP_BIT     0x10
+
+static int
+help_down (void)
+{
+  return (_iocs_bitsns (HELP_GROUP) & HELP_BIT) != 0;
+}
+
+/* HELP が離れるまで待つ (xip のスレッドを止めないように譲りながら) */
+static void
+help_release (void)
+{
+  while (help_down ())
+    _dos_change_pr ();
+}
+
+/* DOS _KFLUSH を、フラッシュだけで入力しないモード (-1) で呼ぶ。dos.h に無いので自前 */
+static void
+dos_kflush (void)
+{
+  register int d0 __asm__ ("d0");
+
+  __asm__ volatile ("move.w #-1,-(%%sp)\n\t"
+                    ".short 0xff0c\n\t"
+                    "addq.l #2,%%sp"
+                    : "=d" (d0) : : "memory", "cc");
+  (void) d0;
+}
+
+/* IOCS _B_KEYINP (0) / _B_KEYSNS (1)。d3 を壊すことがあるのに、付属の関数は守らないので自前で呼ぶ */
+static int
+b_key (int func)
+{
+  register int d0 __asm__ ("d0") = func;
+
+  __asm__ __volatile__ ("trap #15" : "+d" (d0) : : "d3", "cc", "memory");
+  return d0;
+}
+
+/* たまっているキーを捨てる。画面に書いたときに CON が先読みして取り置いた分 (DOS) と、キーバッファの分 (IOCS) */
+static void
+key_discard (void)
+{
+  dos_kflush ();
+  while (b_key (1) != 0)
+    b_key (0);
+}
+
 /* ---- ソケットへの送信 ---- */
 
 /* len バイトを送り切る。送り切れなければ -1 */
@@ -932,6 +984,7 @@ main (int argc, char **argv)
   unsigned char allow[4];       /* -a で指定された、接続を許す相手 */
   char addr[16], allowstr[16];
   int ls, cs, r, i, stop;
+  int by_help;
   socklen_t plen;
   int port = DEFAULT_PORT;
   int have_allow = 0, have_port = 0;
@@ -1007,8 +1060,16 @@ main (int argc, char **argv)
       cs = accept (ls, (struct sockaddr *) &peer, &plen);
       if (cs < 0)
         {
+          /* xip は HELP が押されている間だけ時間切れを早める。だから、ここで押されていれば
+           * HELP で返ったと分かる。画面に出すと遅れるので、その前に見る */
+          by_help = help_down ();
           fail ("accept()", cs);
           close (ls);
+          if (by_help)
+            {
+              help_release ();
+              key_discard ();   /* 残すと、COMMAND.X が HELP 画面を出す */
+            }
           return 1;
         }
 
